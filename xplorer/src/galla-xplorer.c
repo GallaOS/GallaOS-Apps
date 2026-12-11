@@ -35,6 +35,7 @@
 #include <linux/input.h>
 #endif
 #include "galla-pixel.h"
+#include "miniz.h"
 
 #define LW 240
 #define LH 240
@@ -340,9 +341,9 @@ static void draw_icon(int kind, int x, int y, Col m, Col d)
 
 /* ------------------------------------------------------------ state */
 typedef struct { char name[256]; off_t size; time_t mt; unsigned char dir, mark; } Ent;
-enum { M_BROWSE, M_MENU, M_CONFIRM, M_INFO, M_KEYB, M_VIEW, M_NOTICE };
+enum { M_BROWSE, M_MENU, M_CONFIRM, M_INFO, M_KEYB, M_VIEW, M_NOTICE, M_ZIP };
 enum { A_NONE, A_LEFT, A_RIGHT, A_UP, A_DOWN, A_OK, A_BACK, A_X, A_Y, A_L, A_R, A_START };
-enum { MI_COPY, MI_CUT, MI_PASTE, MI_DELETE, MI_RENAME, MI_NEWDIR, MI_INFO, MI_ALL, MI_HIDDEN, MI_SORT };
+enum { MI_COPY, MI_CUT, MI_PASTE, MI_DELETE, MI_RENAME, MI_NEWDIR, MI_INFO, MI_ALL, MI_HIDDEN, MI_SORT, MI_UNZIP, MI_ZSEL, MI_ZALL };
 enum { C_DELETE, C_UNLOCK };
 enum { KB_RENAME, KB_NEWDIR };
 
@@ -766,7 +767,7 @@ static int needs_unlock(int id)
 	int w = 0;
 	if (gal_rw) return 0;
 	if (id == MI_PASTE) w = in_galla(cwd) || (clip_cut && nclip && in_galla(clip[0]));
-	else if (id == MI_DELETE || id == MI_RENAME || id == MI_NEWDIR) w = in_galla(cwd);
+	else if (id == MI_DELETE || id == MI_RENAME || id == MI_NEWDIR || id == MI_UNZIP) w = in_galla(cwd);
 	return w;
 }
 
@@ -784,16 +785,11 @@ static void kb_open(int kmode, const char *title, const char *init)
 	kb_x = kb_y = 0; kb_shift = 0; mode = M_KEYB; dirty = 1;
 }
 
-static void view_open(const char *path, const char *name)
+/* lays out buf (malloc'ed, at least n + 1 bytes; taken over) in the text viewer; total = size of the whole file */
+static void view_set(char *buf, long n, long total, const char *name)
 {
-	FILE *f = fopen(path, "rb");
-	long n;
-	free(vbuf); free(voff); free(vlen); vbuf = NULL; voff = vlen = NULL; nvl = 0; vtop = 0;
-	if (!f) { notice_err("Cannot open file"); return; }
-	vbuf = malloc(512 * 1024 + 1);
-	n = (long)fread(vbuf, 1, 512 * 1024, f);
-	fseek(f, 0, SEEK_END); vsize = ftell(f);
-	fclose(f);
+	free(vbuf); free(voff); free(vlen);
+	vbuf = buf; voff = vlen = NULL; nvl = 0; vtop = 0; vsize = total;
 	vbuf[n] = 0;
 	{
 		int cap = 1024, col = 0, start = 0;
@@ -814,6 +810,19 @@ static void view_open(const char *path, const char *name)
 	}
 	snprintf(vname, sizeof(vname), "%s", name);
 	mode = M_VIEW; dirty = 1;
+}
+
+static void view_open(const char *path, const char *name)
+{
+	FILE *f = fopen(path, "rb");
+	char *b;
+	long n, total;
+	if (!f) { notice_err("Cannot open file"); return; }
+	b = malloc(512 * 1024 + 1);
+	n = (long)fread(b, 1, 512 * 1024, f);
+	fseek(f, 0, SEEK_END); total = ftell(f);
+	fclose(f);
+	view_set(b, n, total, name);
 }
 
 static void info_open(void)
@@ -847,6 +856,428 @@ static void info_open(void)
 	mode = M_INFO; dirty = 1;
 }
 
+/* ------------------------------------------------------------ zip viewer (miniz) */
+typedef struct { char name[256]; uint64_t size, csize; time_t mt; uint32_t crc; int idx; unsigned char dir, mark; } ZEnt;
+#define MAXZE 30000
+#define ZVIEW_MAX (512 * 1024)
+static mz_zip_archive zip;
+static int zopen, in_zip, zsel, ztop, nzent, ztrunc;
+static ZEnt *zent;
+static char zpath[PATH_MAX], zname[256], zcwd[512];      /* zcwd: folder inside the zip, "" or "a/b/" */
+static char zdest[256];                                   /* folder made by the last extraction */
+static int zx_fd, zx_err;
+
+static int is_zip_name(const char *n)
+{
+	size_t l = strlen(n);
+	return l > 4 && !strcasecmp(n + l - 4, ".zip");
+}
+
+/* entry names: '\' becomes '/', bytes that are not valid UTF-8 become '_'.
+ * fat = also replace the characters FAT/exFAT cannot store (used when extracting) */
+static void zip_clean(const char *in, char *out, size_t n, int fat)
+{
+	size_t o = 0;
+	while (*in && o + 4 < n) {
+		unsigned char c = (unsigned char)*in;
+		int len = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 0;
+		for (int k = 1; len && k < len; k++) if (((unsigned char)in[k] & 0xC0) != 0x80) len = 0;
+		if (!len) { out[o++] = '_'; in++; continue; }
+		if (len == 1) {
+			if (c == '\\') c = '/';
+			else if (c < 0x20 || (fat && strchr(":*?\"<>|", c))) c = '_';
+			out[o++] = (char)c; in++;
+		} else {
+			memcpy(out + o, in, (size_t)len); o += (size_t)len; in += len;
+		}
+	}
+	out[o] = 0;
+}
+
+static int zip_path_ok(const char *p)                      /* relative, no "." or ".." parts (zip-slip) */
+{
+	if (!*p || *p == '/') return 0;
+	for (const char *s = p; *s;) {
+		const char *e = strchr(s, '/');
+		size_t l = e ? (size_t)(e - s) : strlen(s);
+		if ((l == 2 && !strncmp(s, "..", 2)) || (l == 1 && *s == '.')) return 0;
+		if (!e) break;
+		s = e + 1;
+	}
+	return 1;
+}
+
+static int cmp_zent(const void *a, const void *b)
+{
+	const ZEnt *x = a, *y = b;
+	int c;
+	if (x->dir != y->dir) return y->dir - x->dir;
+	if (opt_sort == 1 && x->size != y->size) return x->size < y->size ? 1 : -1;
+	if (opt_sort == 2 && x->mt != y->mt) return x->mt < y->mt ? 1 : -1;
+	c = strcasecmp(x->name, y->name);
+	return c ? c : strcmp(x->name, y->name);
+}
+
+/* list the folder zcwd of the open zip: folders are made up from the entry paths */
+static void zip_load(const char *keep)
+{
+	mz_uint n = mz_zip_reader_get_num_files(&zip), pl = (mz_uint)strlen(zcwd);
+	if (!zent) zent = malloc(sizeof(ZEnt) * MAXZE);
+	nzent = 0; ztrunc = 0;
+	for (mz_uint i = 0; i < n; i++) {
+		mz_zip_archive_file_stat st;
+		char full[560], *rest, *sl;
+		ZEnt *e;
+		if (!mz_zip_reader_file_stat(&zip, i, &st)) continue;
+		zip_clean(st.m_filename, full, sizeof(full), 0);
+		if (!zip_path_ok(full) || strncmp(full, zcwd, pl)) continue;
+		rest = full + pl;
+		if ((sl = strchr(rest, '/'))) *sl = 0;
+		if (!*rest) continue;
+		if (nzent >= MAXZE) { ztrunc = 1; break; }
+		e = &zent[nzent++];
+		memset(e, 0, sizeof(*e));
+		snprintf(e->name, sizeof(e->name), "%s", rest);
+		if (sl || st.m_is_directory) { e->dir = 1; e->idx = -1; }
+		else { e->idx = (int)i; e->size = st.m_uncomp_size; e->csize = st.m_comp_size; e->mt = (time_t)st.m_time; e->crc = st.m_crc32; }
+	}
+	qsort(zent, (size_t)nzent, sizeof(ZEnt), cmp_zent);
+	{                                                     /* a folder appears once per file inside it */
+		int w = 0;
+		for (int i = 0; i < nzent; i++)
+			if (!(w && zent[i].dir && zent[w - 1].dir && !strcmp(zent[i].name, zent[w - 1].name))) zent[w++] = zent[i];
+		nzent = w;
+	}
+	zsel = 0; ztop = 0;
+	if (keep)
+		for (int i = 0; i < nzent; i++) if (!strcmp(zent[i].name, keep)) { zsel = i; break; }
+	dirty = 1;
+}
+
+static int zip_openfile(const char *path)
+{
+	const char *b = strrchr(path, '/');
+	mz_zip_zero_struct(&zip);
+	if (!mz_zip_reader_init_file(&zip, path, 0)) {
+		if (mz_zip_get_last_error(&zip) == MZ_ZIP_FILE_OPEN_FAILED) notice_err("Cannot open zip");
+		else notice("Cannot open zip", "", "Not a valid zip archive", "or it is damaged.");
+		return 0;
+	}
+	zopen = 1;
+	snprintf(zpath, sizeof(zpath), "%s", path);
+	snprintf(zname, sizeof(zname), "%s", b ? b + 1 : path);
+	return 1;
+}
+
+static void zip_close(void)
+{
+	if (zopen) mz_zip_reader_end(&zip);
+	zopen = 0;
+}
+
+static int zip_enter(const char *path)
+{
+	if (!zip_openfile(path)) return 0;
+	zcwd[0] = 0; in_zip = 1; mode = M_ZIP;
+	zip_load(NULL);
+	return 1;
+}
+
+/* first bytes of an entry, collected through the extraction callback */
+typedef struct { char *buf; size_t n, cap; int full; } ZBuf;
+static size_t zbuf_cb(void *op, mz_uint64 ofs, const void *p, size_t n)
+{
+	ZBuf *z = op;
+	size_t room = z->cap - z->n;
+	(void)ofs;
+	if (n > room) { memcpy(z->buf + z->n, p, room); z->n += room; z->full = 1; return 0; }   /* enough: stop here */
+	memcpy(z->buf + z->n, p, n); z->n += n;
+	return n;
+}
+
+static void zip_info_open(void)
+{
+	ZEnt *e = &zent[zsel];
+	char p[620], a[32], b[32], t[40];
+	struct tm lt;
+	ninfo = 0;
+	snprintf(info[ninfo++], 72, "Name: %.62s", e->name);
+	snprintf(info[ninfo++], 72, "Type: %s", e->dir ? "Folder in zip" : "File in zip");
+	if (e->dir) {
+		char pre[560];
+		unsigned long long bytes = 0;
+		long count = 0;
+		snprintf(pre, sizeof(pre), "%s%s/", zcwd, e->name);
+		for (mz_uint i = 0; i < mz_zip_reader_get_num_files(&zip); i++) {
+			mz_zip_archive_file_stat st;
+			char full[560];
+			if (!mz_zip_reader_file_stat(&zip, i, &st) || st.m_is_directory) continue;
+			zip_clean(st.m_filename, full, sizeof(full), 0);
+			if (!strncmp(full, pre, strlen(pre))) { bytes += st.m_uncomp_size; count++; }
+		}
+		fmt_size((double)bytes, a, sizeof(a));
+		snprintf(info[ninfo++], 72, "Contents: %ld file%s, %s", count, count == 1 ? "" : "s", a);
+	} else {
+		fmt_size((double)e->size, a, sizeof(a)); fmt_size((double)e->csize, b, sizeof(b));
+		snprintf(info[ninfo++], 72, "Size: %s (%llu bytes)", a, (unsigned long long)e->size);
+		snprintf(info[ninfo++], 72, "Packed: %s (%d%%)", b, e->size ? (int)(e->csize * 100 / e->size) : 100);
+		if (e->mt) {
+			localtime_r(&e->mt, &lt);
+			strftime(t, sizeof(t), "%Y-%m-%d %H:%M", &lt);
+			snprintf(info[ninfo++], 72, "Modified: %s", t);
+		}
+		snprintf(info[ninfo++], 72, "CRC32: %08X", (unsigned)e->crc);
+	}
+	snprintf(info[ninfo++], 72, "Path:");
+	snprintf(p, sizeof(p), "%s:/%s%s", zname, zcwd, e->name);
+	fit_tail(p, 190, info[ninfo++], 72);
+	mode = M_INFO; dirty = 1;
+}
+
+static void zip_open_selected(void)
+{
+	ZEnt *e = &zent[zsel];
+	mz_zip_archive_file_stat st;
+	ZBuf z = { NULL, 0, ZVIEW_MAX, 0 };
+	int ok, nul = 0;
+	if (e->dir) {
+		if (strlen(zcwd) + strlen(e->name) + 2 >= sizeof(zcwd)) return;
+		strcat(zcwd, e->name); strcat(zcwd, "/");
+		zip_load(NULL);
+		return;
+	}
+	if (!mz_zip_reader_file_stat(&zip, (mz_uint)e->idx, &st)) { zip_info_open(); return; }
+	if (st.m_is_encrypted) { notice("Encrypted entry", "", "Password-protected zips", "are not supported."); return; }
+	if (!st.m_is_supported) { notice("Unsupported entry", "", "This compression method", "is not supported."); return; }
+	z.buf = malloc(z.cap + 1);
+	ok = mz_zip_reader_extract_to_callback(&zip, (mz_uint)e->idx, zbuf_cb, &z, 0);
+	if (!ok && !z.full) { free(z.buf); notice("Cannot read entry", "", "The zip is damaged.", ""); return; }
+	for (size_t i = 0; i < z.n && i < 2048; i++) if (!z.buf[i]) { nul = 1; break; }
+	if (nul) { free(z.buf); zip_info_open(); return; }       /* binary: properties instead */
+	view_set(z.buf, (long)z.n, (long)st.m_uncomp_size, e->name);
+}
+
+/* archive indices to extract: everything, or the marked / highlighted entries (folders bring their contents) */
+static int *zip_targets(int all, int *cnt)
+{
+	mz_uint total = mz_zip_reader_get_num_files(&zip);
+	unsigned char *seen = calloc(total ? total : 1, 1);
+	int *out = malloc(sizeof(int) * (total ? total : 1)), n = 0, any = 0, npre = 0;
+	char **pre = calloc((size_t)nzent + 1, sizeof(char *));
+	for (int k = 0; k < nzent; k++) any |= zent[k].mark;
+	if (all) memset(seen, 1, total);
+	else for (int k = 0; k < nzent; k++) {
+		char q[560];
+		if (any ? !zent[k].mark : k != zsel) continue;
+		if (!zent[k].dir) { if (zent[k].idx >= 0) seen[zent[k].idx] = 1; continue; }
+		snprintf(q, sizeof(q), "%s%s/", zcwd, zent[k].name);
+		pre[npre++] = strdup(q);
+	}
+	if (npre)
+		for (mz_uint i = 0; i < total; i++) {
+			mz_zip_archive_file_stat st;
+			char full[560];
+			if (seen[i] || !mz_zip_reader_file_stat(&zip, i, &st)) continue;
+			zip_clean(st.m_filename, full, sizeof(full), 0);
+			for (int j = 0; j < npre; j++) if (!strncmp(full, pre[j], strlen(pre[j]))) { seen[i] = 1; break; }
+		}
+	for (mz_uint i = 0; i < total; i++) if (seen[i]) out[n++] = (int)i;
+	for (int j = 0; j < npre; j++) free(pre[j]);
+	free(pre); free(seen);
+	*cnt = n;
+	return out;
+}
+
+static size_t zx_cb(void *op, mz_uint64 ofs, const void *p, size_t n)
+{
+	const char *b = p;
+	(void)op; (void)ofs;
+	for (size_t o = 0; o < n;) {
+		ssize_t w = write(zx_fd, b + o, n - o);
+		if (w < 0) { zx_err = errno; return 0; }
+		o += (size_t)w;
+	}
+	bytes_done += (double)n;
+	if (busy_tick(0)) { zx_err = ECANCELED; return 0; }
+	return n;
+}
+
+static int mkpath(const char *file, size_t skip)          /* create the folders above file, below the first skip chars */
+{
+	char t[PATH_MAX + 8];
+	snprintf(t, sizeof(t), "%s", file);
+	for (char *s = t + skip + 1; *s; s++)
+		if (*s == '/') {
+			*s = 0;
+			if (mkdir(t, 0755) && errno != EEXIST) return -1;
+			*s = '/';
+		}
+	return 0;
+}
+
+static int hard_err(int e) { return e == ENOSPC || e == EROFS || e == EIO || e == EDQUOT; }
+
+/* extract the given entries into a new folder named after the zip, next to it (cwd) */
+static void zip_extract(const int *idx, int n)
+{
+	char stem[256], root[PATH_MAX], dst[PATH_MAX + 8], full[560], l[64];
+	double total = 0;
+	int done = 0, skipped = 0, damaged = 0, aborted = 0;
+	struct statvfs sv;
+	size_t rl;
+	for (int i = 0; i < n; i++) {
+		mz_zip_archive_file_stat st;
+		if (mz_zip_reader_file_stat(&zip, (mz_uint)idx[i], &st) && !st.m_is_directory && !st.m_is_encrypted && st.m_is_supported) total += (double)st.m_uncomp_size;
+	}
+	if (!statvfs(cwd, &sv) && total + 1048576.0 > (double)sv.f_bavail * (double)sv.f_frsize) {
+		char a[32], b[32];
+		fmt_size(total, a, sizeof(a)); fmt_size((double)sv.f_bavail * (double)sv.f_frsize, b, sizeof(b));
+		snprintf(l, sizeof(l), "Needs %s, %s free", a, b);
+		notice("Not enough space", "", l, "");
+		return;
+	}
+	snprintf(stem, sizeof(stem), "%s", zname);
+	if (is_zip_name(stem)) stem[strlen(stem) - 4] = 0;
+	if (!stem[0]) snprintf(stem, sizeof(stem), "extracted");
+	unique_dest(cwd, stem, 1, root, sizeof(root));
+	if (mkdir(root, 0755)) { notice_err("Cannot create folder"); return; }
+	rl = strlen(root);
+	snprintf(zdest, sizeof(zdest), "%s", strrchr(root, '/') + 1);
+	busy_title = "Extracting"; bytes_done = 0; bytes_total = total; cancelled = 0; busy_n = n; busy_i = 0;
+	snprintf(busy_name, sizeof(busy_name), "%s", zname);
+	busy_tick(1);
+	for (int i = 0; i < n && !cancelled && !aborted; i++) {
+		mz_zip_archive_file_stat st;
+		const char *leaf;
+		int ok;
+		busy_i = i;
+		if (!mz_zip_reader_file_stat(&zip, (mz_uint)idx[i], &st)) { damaged++; continue; }
+		zip_clean(st.m_filename, full, sizeof(full), 1);
+		if (!zip_path_ok(full) || rl + 1 + strlen(full) + 2 >= PATH_MAX) { skipped++; continue; }
+		leaf = strrchr(full, '/');
+		snprintf(busy_name, sizeof(busy_name), "%s", leaf && leaf[1] ? leaf + 1 : full);
+		snprintf(dst, sizeof(dst), "%s/%s", root, full);
+		if (st.m_is_directory) {
+			if (dst[strlen(dst) - 1] != '/') strcat(dst, "/");
+			if (mkpath(dst, rl) && hard_err(errno)) { zx_err = errno; aborted = 1; }
+			continue;
+		}
+		if (st.m_is_encrypted || !st.m_is_supported) { skipped++; continue; }
+		if (mkpath(dst, rl)) { if (hard_err(errno)) { zx_err = errno; aborted = 1; } else skipped++; continue; }
+		zx_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (zx_fd < 0) { zx_err = errno; if (hard_err(zx_err)) aborted = 1; else skipped++; continue; }
+		zx_err = 0;
+		ok = mz_zip_reader_extract_to_callback(&zip, (mz_uint)idx[i], zx_cb, NULL, 0);
+		if (close(zx_fd) < 0 && ok && !zx_err) { zx_err = errno; ok = 0; }
+		if (!ok) {
+			unlink(dst);
+			if (cancelled) break;
+			if (hard_err(zx_err)) aborted = 1;
+			else if (zx_err) skipped++;                   /* cannot write this name */
+			else damaged++;                               /* bad data or CRC mismatch */
+			continue;
+		}
+		done++;
+	}
+	sync();
+	if (!done) rmdir(root);                               /* nothing came out: drop the empty folder */
+	if (in_zip) for (int i = 0; i < nzent; i++) zent[i].mark = 0;
+	if (cancelled) set_toast("Cancelled after %d file%s", done, done == 1 ? "" : "s");
+	else if (aborted) { errno = zx_err; notice_err("Extract failed"); }
+	else if (skipped || damaged) {
+		snprintf(l, sizeof(l), "%d ok, %d skipped, %d damaged", done, skipped, damaged);
+		notice("Extracted with problems", "", l, "");
+	} else set_toast("Extracted %d file%s", done, done == 1 ? "" : "s");
+}
+
+/* browse menu: Extract here, for the highlighted .zip */
+static void zip_unzip_here(void)
+{
+	char p[PATH_MAX];
+	int n, *idx;
+	path_join(p, sizeof(p), cwd, ent[sel].name);
+	if (!zip_openfile(p)) return;
+	zdest[0] = 0;
+	idx = zip_targets(1, &n);
+	if (n) zip_extract(idx, n); else set_toast("The zip is empty");
+	free(idx);
+	zip_close();
+	load_dir(zdest[0] ? zdest : ent[sel].name);
+}
+
+static void zip_menu_build(void)
+{
+	nmenu = 0;
+	if (nzent) menu_ids[nmenu++] = MI_ZSEL;
+	menu_ids[nmenu++] = MI_ZALL;
+	if (nzent) { menu_ids[nmenu++] = MI_INFO; menu_ids[nmenu++] = MI_ALL; }
+	menu_ids[nmenu++] = MI_SORT;
+	msel = 0; mode = M_MENU; dirty = 1;
+}
+
+static void zip_op(int id)
+{
+	if ((id == MI_ZSEL || id == MI_ZALL) && !gal_rw && in_galla(cwd)) {
+		cf_pending = id;
+		ask_confirm(C_UNLOCK, "Boot partition", "GALLA holds the kernel. Wrong", "changes can stop it booting.");
+		return;
+	}
+	switch (id) {
+	case MI_ZSEL: case MI_ZALL: {
+		int n, *idx = zip_targets(id == MI_ZALL, &n);
+		if (n) zip_extract(idx, n); else set_toast("Nothing to extract");
+		free(idx);
+		break;
+	}
+	case MI_INFO: if (nzent) zip_info_open(); break;
+	case MI_ALL: {
+		int any = 0;
+		for (int i = 0; i < nzent; i++) any |= zent[i].mark;
+		for (int i = 0; i < nzent; i++) zent[i].mark = !any;
+		break;
+	}
+	case MI_SORT: {
+		char k[256];
+		snprintf(k, sizeof(k), "%s", nzent ? zent[zsel].name : "");
+		opt_sort = (opt_sort + 1) % 3; cfg_save();
+		zip_load(k);
+		break;
+	}
+	}
+	dirty = 1;
+}
+
+static void zip_up(void)
+{
+	if (zcwd[0]) {
+		char keep[256], *s;
+		zcwd[strlen(zcwd) - 1] = 0;
+		s = strrchr(zcwd, '/');
+		snprintf(keep, sizeof(keep), "%.255s", s ? s + 1 : zcwd);
+		if (s) s[1] = 0; else zcwd[0] = 0;
+		zip_load(keep);
+		return;
+	}
+	zip_close();
+	in_zip = 0; mode = M_BROWSE;
+	load_dir(zname);
+}
+
+static void zip_handle(int act)
+{
+	switch (act) {
+	case A_UP: if (nzent) zsel = (zsel + nzent - 1) % nzent; break;
+	case A_DOWN: if (nzent) zsel = (zsel + 1) % nzent; break;
+	case A_LEFT: case A_L: zsel = clampi(zsel - LIST_VIS, 0, nzent ? nzent - 1 : 0); break;
+	case A_RIGHT: case A_R: zsel = clampi(zsel + LIST_VIS, 0, nzent ? nzent - 1 : 0); break;
+	case A_OK: if (nzent) zip_open_selected(); break;
+	case A_BACK: zip_up(); break;
+	case A_X: zip_menu_build(); break;
+	case A_Y: if (nzent) { zent[zsel].mark = !zent[zsel].mark; zsel = clampi(zsel + 1, 0, nzent - 1); } break;
+	case A_START: zip_op(MI_ALL); break;
+	}
+}
+
 static void start_op(int id)
 {
 	if (id == MI_COPY || id == MI_CUT) {
@@ -878,6 +1309,7 @@ static void start_op(int id)
 	case MI_RENAME: if (nent) kb_open(KB_RENAME, "Rename", ent[sel].name); break;
 	case MI_NEWDIR: kb_open(KB_NEWDIR, "New folder", "New folder"); break;
 	case MI_INFO: if (nent) info_open(); break;
+	case MI_UNZIP: if (nent) zip_unzip_here(); break;
 	case MI_ALL: {
 		int any = 0;
 		for (int i = 0; i < nent; i++) any |= ent[i].mark;
@@ -895,6 +1327,7 @@ static void menu_build(void)
 	nmenu = 0;
 	if (nent) { menu_ids[nmenu++] = MI_COPY; menu_ids[nmenu++] = MI_CUT; }
 	if (nclip) menu_ids[nmenu++] = MI_PASTE;
+	if (nent && !ent[sel].dir && is_zip_name(ent[sel].name)) menu_ids[nmenu++] = MI_UNZIP;
 	if (nent) { menu_ids[nmenu++] = MI_DELETE; menu_ids[nmenu++] = MI_RENAME; }
 	menu_ids[nmenu++] = MI_NEWDIR;
 	if (nent) { menu_ids[nmenu++] = MI_INFO; menu_ids[nmenu++] = MI_ALL; }
@@ -904,10 +1337,12 @@ static void menu_build(void)
 
 static void menu_label(int id, char *l, size_t ln, char *v, size_t vn)
 {
-	static const char *const N[] = { "Copy", "Cut", "Paste", "Delete", "Rename", "New folder", "Properties", "Select all", "Show hidden", "Sort by" };
+	static const char *const N[] = { "Copy", "Cut", "Paste", "Delete", "Rename", "New folder", "Properties", "Select all", "Show hidden", "Sort by", "Extract here", "Extract this", "Extract all" };
 	int any = 0;
 	snprintf(l, ln, "%s", N[id]); v[0] = 0;
-	for (int i = 0; i < nent; i++) any |= ent[i].mark;
+	if (in_zip) { for (int i = 0; i < nzent; i++) any |= zent[i].mark; }
+	else for (int i = 0; i < nent; i++) any |= ent[i].mark;
+	if (id == MI_ZSEL && any) snprintf(l, ln, "Extract marked");
 	if (id == MI_ALL && any) snprintf(l, ln, "Clear marks");
 	if (id == MI_PASTE) snprintf(v, vn, "%d", nclip);
 	if (id == MI_HIDDEN) snprintf(v, vn, "%s", opt_hidden ? "On" : "Off");
@@ -1061,6 +1496,41 @@ static void draw_viewer(void)
 	text(pos, 1, K_DIM, LW - MARGIN, FOOT_Y + 2, T_R, 255);
 }
 
+static void draw_zip(void)
+{
+	int rw = LW - 2 * MARGIN - (nzent > LIST_VIS ? 4 : 0), marked = 0;
+	char p[600], l[96];
+	for (int i = 0; i < nzent; i++) marked += zent[i].mark;
+	snprintf(p, sizeof(p), "%s:/%s", zname, zcwd);
+	fit_tail(p, LW - 2 * MARGIN - 48, l, sizeof(l));
+	text(l, 1, K_DIM, MARGIN, 25, T_L, 255);
+	if (marked) { snprintf(p, sizeof(p), "%d marked", marked); text(p, 1, K_REDL, LW - MARGIN, 25, T_R, 255); }
+	else if (ztrunc) { snprintf(p, sizeof(p), "first %d", MAXZE); text(p, 1, K_MUTE, LW - MARGIN, 25, T_R, 255); }
+	if (!nzent) { text(zcwd[0] ? "Empty folder" : "Empty archive", 1, K_DIM, LW / 2, 100, T_C, 255); return; }
+	zsel = clampi(zsel, 0, nzent - 1);
+	if (zsel < ztop) ztop = zsel;
+	if (zsel >= ztop + LIST_VIS) ztop = zsel - LIST_VIS + 1;
+	for (int i = ztop; i < nzent && i < ztop + LIST_VIS; i++) {
+		ZEnt *e = &zent[i];
+		int y = LIST_TOP + (i - ztop) * ROW_H, on = i == zsel, nx = MARGIN + 16;
+		char sz[24];
+		if (on) { pshadow(MARGIN, y, rw, ROW_H - 1, 110); pbox(MARGIN, y, rw, ROW_H - 1, K_RED, K_REDL); }
+		else if (i & 1) rect_a(MARGIN, y, rw, ROW_H - 1, K_REDD, 120);
+		draw_icon(e->dir ? 0 : 1, MARGIN + 4, y + 1, on ? K_WHITE : e->dir ? K_REDL : K_DIM, on ? K_REDM : K_REDD);
+		if (e->mark) { text("\xE2\x98\x85", 1, on ? K_WHITE : K_REDL, nx, y + 2, T_L, 255); nx += 8; }
+		sz[0] = 0;
+		if (!e->dir) fmt_size((double)e->size, sz, sizeof(sz));
+		fit_text(e->name, rw - (nx - MARGIN) - 6 - (sz[0] ? text_w(sz, 1, 0) + 6 : 0), l, sizeof(l));
+		text(l, 1, on ? K_WHITE : K_DIM, nx, y + 2, T_L, 255);
+		text(sz, 1, on ? K_WHITE : K_MUTE, MARGIN + rw - 5, y + 2, T_R, 255);
+	}
+	if (nzent > LIST_VIS) {
+		int sh = LIST_VIS * ROW_H - 1, th = clampi(sh * LIST_VIS / nzent, 8, sh);
+		rect_a(LW - 5, LIST_TOP, 2, sh, K_BLACK, 140);
+		rect(LW - 5, LIST_TOP + (sh - th) * ztop / (nzent - LIST_VIS), 2, th, K_REDL);
+	}
+}
+
 static void render(uint32_t now)
 {
 	Hint hb[] = { { "A", "Open" }, { "B", "Back" }, { "X", "Menu" }, { "Y", "Mark" } };
@@ -1070,9 +1540,10 @@ static void render(uint32_t now)
 	int x, y;
 	memcpy(cv, bgbuf, sizeof(cv));
 	update_battery(now);
-	draw_header(mode == M_VIEW ? vname : mode == M_KEYB ? "Galla Xplorer" : "Galla Xplorer");
+	draw_header(mode == M_VIEW ? vname : "Galla Xplorer");
 	if (mode == M_VIEW) { draw_viewer(); draw_footer(hv, 3); }
 	else if (mode == M_KEYB) { draw_keyboard(); draw_footer(hk, 5); }
+	else if (in_zip) { draw_zip(); draw_footer(hb, 4); }
 	else if (!cwd[0]) { draw_drives(); draw_footer(hd, 2); }
 	else { draw_browse(); draw_footer(hb, 4); }
 	if (toast[0] && now < toast_until) {
@@ -1115,12 +1586,16 @@ static void render(uint32_t now)
 }
 
 /* ------------------------------------------------------------ action dispatch */
+static int base_mode(void) { return in_zip ? M_ZIP : M_BROWSE; }     /* where dialogs return to */
+static void dispatch_op(int id) { if (in_zip) zip_op(id); else start_op(id); }
+
 static void open_selected(void)
 {
 	Ent *e = &ent[sel];
 	char p[PATH_MAX];
 	path_join(p, sizeof(p), cwd, e->name);
 	if (e->dir) { enter_dir(p); return; }
+	if (is_zip_name(e->name)) { zip_enter(p); return; }
 	if (is_text_file(p, e->size)) view_open(p, e->name);
 	else info_open();
 }
@@ -1130,24 +1605,24 @@ static void handle(int act)
 	if (act == A_NONE) return;
 	dirty = 1;
 	switch (mode) {
-	case M_NOTICE: if (act == A_OK || act == A_BACK) mode = M_BROWSE; return;
-	case M_INFO: if (act == A_OK || act == A_BACK) mode = M_BROWSE; return;
+	case M_NOTICE: if (act == A_OK || act == A_BACK) mode = base_mode(); return;
+	case M_INFO: if (act == A_OK || act == A_BACK) mode = base_mode(); return;
 	case M_CONFIRM:
-		if (act == A_BACK) { mode = M_BROWSE; return; }
+		if (act == A_BACK) { mode = base_mode(); return; }
 		if (act != A_OK) return;
-		mode = M_BROWSE;
+		mode = base_mode();
 		if (cf_what == C_DELETE) do_delete();
 		else if (cf_what == C_UNLOCK) {
 			if (run_mount("remount,rw")) { notice("Cannot unlock", "", "The boot partition would", "not remount writable."); return; }
 			gal_rw = 1;
-			start_op(cf_pending);
+			dispatch_op(cf_pending);
 		}
 		return;
 	case M_MENU:
-		if (act == A_BACK || act == A_X) { mode = M_BROWSE; return; }
+		if (act == A_BACK || act == A_X) { mode = base_mode(); return; }
 		if (act == A_UP) msel = (msel + nmenu - 1) % nmenu;
 		else if (act == A_DOWN) msel = (msel + 1) % nmenu;
-		else if (act == A_OK) { int id = menu_ids[msel]; mode = M_BROWSE; start_op(id); }
+		else if (act == A_OK) { int id = menu_ids[msel]; mode = base_mode(); dispatch_op(id); }
 		return;
 	case M_KEYB:
 		if (act == A_BACK) { mode = M_BROWSE; return; }
@@ -1161,13 +1636,14 @@ static void handle(int act)
 		else if (act == A_START) kb_done();
 		return;
 	case M_VIEW:
-		if (act == A_BACK || act == A_OK) { mode = M_BROWSE; return; }
+		if (act == A_BACK || act == A_OK) { mode = base_mode(); return; }
 		if (act == A_UP) vtop--;
 		else if (act == A_DOWN) vtop++;
 		else if (act == A_L || act == A_LEFT) vtop -= VROWS - 1;
 		else if (act == A_R || act == A_RIGHT) vtop += VROWS - 1;
 		vtop = clampi(vtop, 0, nvl > VROWS ? nvl - VROWS : 0);
 		return;
+	case M_ZIP: zip_handle(act); return;
 	}
 	if (!cwd[0]) {                                  /* drive list */
 		struct stat st;
@@ -1456,6 +1932,52 @@ static void type_text(const char *s)
 			if (KROWS[y][x] == *s) { kb_x = x; kb_y = y; handle(A_OK); }
 }
 
+static int zsel_name(const char *n) { for (int i = 0; i < nzent; i++) if (!strcmp(zent[i].name, n)) { zsel = i; return 1; } return 0; }
+static long fsize(const char *p) { struct stat st; return stat(p, &st) ? -1 : (long)st.st_size; }
+static void pick(int id) { for (int i = 0; i < nmenu; i++) if (menu_ids[i] == id) msel = i; }
+
+/* names the miniz writer refuses (absolute, backslash) are written with a placeholder and patched in the file */
+static void patch_name(char *data, long n, const char *from, const char *to)
+{
+	size_t l = strlen(from);
+	for (long i = 0; i + (long)l <= n; i++) if (!memcmp(data + i, from, l)) memcpy(data + i, to, l);
+}
+
+static void make_test_zip(const char *path, const char *corrupt_path)
+{
+	static char big[600000], zeros[100000], bin[1000];
+	mz_zip_archive z;
+	FILE *f;
+	long n;
+	char *data;
+	memset(&z, 0, sizeof(z));
+	for (size_t i = 0; i < sizeof(big); i++) big[i] = i % 40 == 39 ? '\n' : (char)('a' + i % 26);
+	for (size_t i = 0; i < sizeof(bin); i++) bin[i] = (char)i;
+	if (!mz_zip_writer_init_file(&z, path, 0)) { printf("cannot write the test zip\n"); exit(1); }
+	mz_zip_writer_add_mem(&z, "readme.txt", "Hello from zip\n", 15, MZ_NO_COMPRESSION);
+	mz_zip_writer_add_mem(&z, "roms/gb/Tetris.gb", zeros, sizeof(zeros), MZ_BEST_COMPRESSION);
+	mz_zip_writer_add_mem(&z, "roms/gb/notes.txt", "notes\n", 6, MZ_BEST_COMPRESSION);
+	mz_zip_writer_add_mem(&z, "empty/", NULL, 0, 0);
+	mz_zip_writer_add_mem(&z, "../evil.txt", "x", 1, 0);
+	mz_zip_writer_add_mem(&z, "#abs.txt", "x", 1, 0);
+	mz_zip_writer_add_mem(&z, "dos#win.txt", "windows\n", 8, 0);
+	mz_zip_writer_add_mem(&z, "big.log", big, sizeof(big), MZ_BEST_COMPRESSION);
+	mz_zip_writer_add_mem(&z, "bad:name?.txt", "x", 1, 0);
+	mz_zip_writer_add_mem(&z, "caf\xc3\xa9.txt", "cafe\n", 5, 0);
+	mz_zip_writer_add_mem(&z, "stored.bin", bin, sizeof(bin), MZ_NO_COMPRESSION);
+	mz_zip_writer_finalize_archive(&z);
+	mz_zip_writer_end(&z);
+	f = fopen(path, "rb"); fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET);
+	data = malloc((size_t)n); if (fread(data, 1, (size_t)n, f) != (size_t)n) exit(1);
+	fclose(f);
+	patch_name(data, n, "#abs.txt", "/abs.txt");
+	patch_name(data, n, "dos#win.txt", "dos\\win.txt");
+	f = fopen(path, "wb"); fwrite(data, 1, (size_t)n, f); fclose(f);
+	data[40 + 1] ^= (char)0xFF;                         /* readme.txt's data: CRC no longer matches */
+	f = fopen(corrupt_path, "wb"); fwrite(data, 1, (size_t)n, f); fclose(f);
+	free(data);
+}
+
 int main(int argc, char **argv)
 {
 	const char *out = argc > 1 ? argv[1] : ".";
@@ -1527,6 +2049,79 @@ int main(int argc, char **argv)
 	handle(A_X); for (int i = 0; i < nmenu; i++) if (menu_ids[i] == MI_DELETE) msel = i; handle(A_OK);
 	CHECK(mode == M_CONFIRM && cf_what == C_UNLOCK); snap(out, "11-unlock"); handle(A_BACK);
 	CHECK(mode == M_BROWSE && !gal_rw);
+
+	/* ---- zip viewer: browse, view, properties, extract ---- */
+	snprintf(p, sizeof(p), "%s/test.zip", r);
+	snprintf(cmd, sizeof(cmd), "%s/corrupt.zip", r);
+	make_test_zip(p, cmd);
+	snprintf(cmd, sizeof(cmd), "cd '%s' && echo 'not a zip' > bad.zip && head -c 600 test.zip > cut.zip && cp test.zip '%s/test.zip'", r, g);
+	if (system(cmd)) return 1;
+	cwd[0] = 0; dsel = 0; handle(A_OK); CHECK(!strcmp(cwd, r));
+	sel_name("bad.zip"); handle(A_OK); CHECK(mode == M_NOTICE && !in_zip); handle(A_OK);
+	sel_name("cut.zip"); handle(A_OK); CHECK(mode == M_NOTICE && !in_zip); handle(A_OK);
+	sel_name("test.zip"); handle(A_X); pick(MI_UNZIP);
+	{ int have = 0; for (int i = 0; i < nmenu; i++) have |= menu_ids[i] == MI_UNZIP; CHECK(have); }
+	handle(A_BACK);
+	handle(A_OK); CHECK(in_zip && mode == M_ZIP);
+	CHECK(nzent == 8);                                                    /* dos, empty, roms + 5 files; evil and abs hidden */
+	CHECK(zent[0].dir && !strcmp(zent[0].name, "dos") && !strcmp(zent[1].name, "empty") && !strcmp(zent[2].name, "roms"));
+	snap(out, "12-zip");
+	zsel_name("readme.txt"); handle(A_OK); CHECK(mode == M_VIEW && nvl == 1); snap(out, "13-zip-view");
+	handle(A_BACK); CHECK(mode == M_ZIP);
+	zsel_name("big.log"); handle(A_OK); CHECK(mode == M_VIEW && vsize == 600000 && strlen(vbuf) == 512 * 1024); handle(A_BACK);
+	zsel_name("stored.bin"); handle(A_OK); CHECK(mode == M_INFO); snap(out, "14-zip-info"); handle(A_OK); CHECK(mode == M_ZIP);
+	zsel_name("roms"); handle(A_OK); CHECK(!strcmp(zcwd, "roms/") && nzent == 1 && zent[0].dir);
+	handle(A_OK); CHECK(!strcmp(zcwd, "roms/gb/") && nzent == 2); snap(out, "15-zip-sub");
+	handle(A_BACK); CHECK(!strcmp(zcwd, "roms/") && !strcmp(zent[zsel].name, "gb"));
+	handle(A_BACK); CHECK(!zcwd[0] && in_zip && !strcmp(zent[zsel].name, "roms"));
+
+	/* extract the marked entries (a folder brings its contents) */
+	zsel_name("roms"); handle(A_Y); zsel_name("readme.txt"); handle(A_Y);
+	handle(A_X); CHECK(mode == M_MENU); snap(out, "16-zip-menu");
+	pick(MI_ZSEL); handle(A_OK);
+	CHECK(mode == M_ZIP);
+	snprintf(p, sizeof(p), "%s/test/readme.txt", r); CHECK(fsize(p) == 15);
+	snprintf(p, sizeof(p), "%s/test/roms/gb/Tetris.gb", r); CHECK(fsize(p) == 100000);
+	snprintf(p, sizeof(p), "%s/test/roms/gb/notes.txt", r); CHECK(fsize(p) == 6);
+	snprintf(p, sizeof(p), "%s/test/big.log", r); CHECK(!exists(p));
+	CHECK(!zent[0].mark && !zent[1].mark);
+
+	/* extract everything: new folder, unsafe names stay out, odd names are cleaned */
+	handle(A_X); pick(MI_ZALL); handle(A_OK);
+	CHECK(mode == M_NOTICE);                                               /* evil.txt and abs.txt were skipped: the user is told */
+	handle(A_OK); CHECK(mode == M_ZIP);
+	snprintf(p, sizeof(p), "%s/test (copy)/big.log", r); CHECK(fsize(p) == 600000);
+	snprintf(p, sizeof(p), "%s/test (copy)/dos/win.txt", r); CHECK(fsize(p) == 8);
+	snprintf(p, sizeof(p), "%s/test (copy)/bad_name_.txt", r); CHECK(exists(p));
+	snprintf(p, sizeof(p), "%s/test (copy)/caf\xc3\xa9.txt", r); CHECK(fsize(p) == 5);
+	snprintf(p, sizeof(p), "%s/test (copy)/stored.bin", r); CHECK(fsize(p) == 1000);
+	snprintf(p, sizeof(p), "%s/test (copy)/empty", r); CHECK(exists(p));
+	snprintf(p, sizeof(p), "%s/evil.txt", r); CHECK(!exists(p));
+	CHECK(!exists("/abs.txt"));
+	zsel_name("readme.txt"); handle(A_X); pick(MI_INFO); handle(A_OK); CHECK(mode == M_INFO && ninfo >= 6); handle(A_OK);
+	handle(A_X); pick(MI_SORT); handle(A_OK); CHECK(opt_sort == 1); handle(A_X); pick(MI_SORT); handle(A_OK); handle(A_X); pick(MI_SORT); handle(A_OK); CHECK(opt_sort == 0);
+	handle(A_BACK); CHECK(!in_zip && mode == M_BROWSE);
+
+	/* Extract here from the browser */
+	sel_name("test.zip"); handle(A_X); pick(MI_UNZIP); handle(A_OK);
+	snprintf(p, sizeof(p), "%s/test (copy 2)/roms/gb/Tetris.gb", r); CHECK(fsize(p) == 100000);
+	CHECK(mode == M_NOTICE); handle(A_OK);                                /* the two unsafe names were skipped */
+	CHECK(!in_zip && mode == M_BROWSE && !strcmp(ent[sel].name, "test (copy 2)"));
+
+	/* a damaged entry is reported, the rest still comes out */
+	sel_name("corrupt.zip"); handle(A_OK); CHECK(in_zip);
+	handle(A_X); pick(MI_ZALL); handle(A_OK);
+	CHECK(mode == M_NOTICE); snap(out, "17-zip-problems"); handle(A_OK);
+	snprintf(p, sizeof(p), "%s/corrupt/readme.txt", r); CHECK(!exists(p));
+	snprintf(p, sizeof(p), "%s/corrupt/big.log", r); CHECK(fsize(p) == 600000);
+	handle(A_BACK); CHECK(!in_zip);
+
+	/* a zip on GALLA asks before extracting */
+	cwd[0] = 0; dsel = 1; handle(A_OK); CHECK(in_galla(cwd));
+	sel_name("test.zip"); handle(A_OK); CHECK(in_zip);
+	handle(A_X); pick(MI_ZALL); handle(A_OK);
+	CHECK(mode == M_CONFIRM && cf_what == C_UNLOCK); handle(A_BACK); CHECK(mode == M_ZIP && !gal_rw);
+	handle(A_BACK); CHECK(!in_zip && mode == M_BROWSE);
 	printf(fails ? "%d FAILED\n" : "all checks passed\n", fails);
 	return fails != 0;
 }

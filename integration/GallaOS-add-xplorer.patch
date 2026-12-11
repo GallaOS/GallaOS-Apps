@@ -43,20 +43,22 @@ diff -ruN a/br2-external/package/rgos/galla-xplorer/Config.in os2/br2-external/p
 +	select BR2_PACKAGE_SDL2
 +	help
 +	  Galla Xplorer: file explorer for the GALLA and ROMS partitions
-+	  (browse, view, copy, move, rename, delete), in GallaUI's style.
++	  (browse, view, copy, move, rename, delete, open and extract zips), in GallaUI's style.
 +	  Built from https://github.com/GallaOS/GallaOS-Apps.
 diff -ruN a/br2-external/package/rgos/galla-xplorer/galla-xplorer.mk os2/br2-external/package/rgos/galla-xplorer/galla-xplorer.mk
 --- a/br2-external/package/rgos/galla-xplorer/galla-xplorer.mk	1970-01-01 00:00:00.000000000 +0000
 +++ b/br2-external/package/rgos/galla-xplorer/galla-xplorer.mk	2026-12-11 20:34:32.669199616 +0000
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,19 @@
 +GALLA_XPLORER_VERSION = main
 +GALLA_XPLORER_SITE = https://github.com/GallaOS/GallaOS-Apps.git
 +GALLA_XPLORER_SITE_METHOD = git
 +GALLA_XPLORER_GIT_SUBMODULES = NO
 +GALLA_XPLORER_DEPENDENCIES = sdl2
++GALLA_XPLORER_MZ = -DMINIZ_NO_ARCHIVE_WRITING_APIS -DMINIZ_NO_ZLIB_APIS
 +
 +define GALLA_XPLORER_BUILD_CMDS
-+	$(TARGET_CC) $(TARGET_CFLAGS) -O2 -ffunction-sections -fdata-sections $$($(STAGING_DIR)/usr/bin/sdl2-config --cflags) -I$(@D)/xplorer/src -o $(@D)/galla-xplorer $(@D)/xplorer/src/galla-xplorer.c $$($(STAGING_DIR)/usr/bin/sdl2-config --libs) -lm -Wl,--gc-sections $(TARGET_LDFLAGS)
++	$(TARGET_CC) $(TARGET_CFLAGS) -O2 -w -ffunction-sections -fdata-sections $(GALLA_XPLORER_MZ) -c -o $(@D)/miniz.o $(@D)/xplorer/src/miniz.c
++	$(TARGET_CC) $(TARGET_CFLAGS) -O2 -ffunction-sections -fdata-sections $(GALLA_XPLORER_MZ) $$($(STAGING_DIR)/usr/bin/sdl2-config --cflags) -I$(@D)/xplorer/src -o $(@D)/galla-xplorer $(@D)/xplorer/src/galla-xplorer.c $(@D)/miniz.o $$($(STAGING_DIR)/usr/bin/sdl2-config --libs) -lm -Wl,--gc-sections $(TARGET_LDFLAGS)
 +endef
 +
 +# the launcher goes to /usr/share/galla/apps; S30galla-roms copies it to ROMS:/galla/apps when it is not there yet

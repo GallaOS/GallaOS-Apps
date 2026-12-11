@@ -5,8 +5,10 @@ set -e
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-$here/out}
 mkdir -p "$out"
+out=$(cd "$out" && pwd)
+gcc -std=gnu11 -O1 -w -c -o "$out/miniz.o" "$here/../xplorer/src/miniz.c"     # the harness also writes test zips: writer kept
 gcc -std=gnu11 -O1 -Wall -Wextra -Wno-unused-parameter -DXP_HEADLESS -I"$here/../xplorer/src" \
-	-o "$out/xplorer-test" "$here/../xplorer/src/galla-xplorer.c" -lm
+	-o "$out/xplorer-test" "$here/../xplorer/src/galla-xplorer.c" "$out/miniz.o" -lm
 "$out/xplorer-test" "$out"
 if python3 -c 'import PIL' 2>/dev/null; then
 	python3 - "$out" <<'PY'
