@@ -1,0 +1,14 @@
+name: test
+on: [push, pull_request]
+jobs:
+  headless:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libsdl2-dev
+      - name: file-operation checks + screenshots
+        run: sh tests/run.sh build/test
+      - name: native build (SDL)
+        run: make
+      - uses: actions/upload-artifact@v4
+        with: { name: screenshots, path: build/test/*.ppm }

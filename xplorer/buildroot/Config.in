@@ -1,0 +1,7 @@
+config BR2_PACKAGE_GALLA_XPLORER
+	bool "galla-xplorer"
+	select BR2_PACKAGE_SDL2
+	help
+	  Galla Xplorer: file explorer for the GALLA and ROMS partitions
+	  (browse, view, copy, move, rename, delete), in GallaUI's style.
+	  Built from https://github.com/GallaOS/GallaOS-Apps.
