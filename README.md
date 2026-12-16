@@ -1,6 +1,6 @@
-# Ketchup
+# Argon
 
-Ketchup is the apps repository for [GallaOS](https://github.com/GallaOS/GallaOS), each app in its own folder, in Xenon's style
+Argon is the apps repository for [GallaOS](https://github.com/GallaOS/GallaOS), each app in its own folder, in Xenon's style
 (240x240 integer-scaled canvas, built-in pixel font, ROMS:/galla/colorscheme theme, pad mapping from
 ROMS:/galla/inputmap). Apps appear under **Applications** in the launcher.
 
