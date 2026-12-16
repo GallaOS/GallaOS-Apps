@@ -8,7 +8,7 @@ PREFIX  ?= /usr
 
 all: build/galla-xplorer
 
-build/galla-xplorer: xplorer/src/galla-xplorer.c xplorer/src/mustard-pixel.h xplorer/src/miniz.h build/miniz.o
+build/galla-xplorer: xplorer/src/galla-xplorer.c xplorer/src/xenon-pixel.h xplorer/src/miniz.h build/miniz.o
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(MZ_FLAGS) $(SDL_CFLAGS) -Ixplorer/src -o $@ xplorer/src/galla-xplorer.c build/miniz.o $(SDL_LIBS) -lm -Wl,--gc-sections
 
