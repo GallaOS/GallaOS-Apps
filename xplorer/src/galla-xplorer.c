@@ -2,8 +2,8 @@
  * galla-xplorer - file explorer for GallaOS.
  *
  * Browse, view, copy, move, rename and delete files on the GALLA (boot) and
- * ROMS partitions of the RG Rotate. Same look as galla-ui: a fixed 240x240
- * canvas, integer-scaled, built-in 5x7 pixel font (galla-pixel.h), the
+ * ROMS partitions of the RG Rotate. Same look as mustard-ui: a fixed 240x240
+ * canvas, integer-scaled, built-in 5x7 pixel font (mustard-pixel.h), the
  * ROMS:/galla/colorscheme theme, and the pad mapping from ROMS:/galla/inputmap.
  *
  * Started from Applications by ROMS:/galla/apps/Galla Xplorer.sh.
@@ -34,7 +34,7 @@
 #include <linux/fb.h>
 #include <linux/input.h>
 #endif
-#include "galla-pixel.h"
+#include "mustard-pixel.h"
 #include "miniz.h"
 
 #define LW 240
@@ -66,7 +66,7 @@ static Col K_BLACK, K_SHADE, K_WHITE, K_DIM, K_MUTE, K_RED, K_REDL, K_REDM, K_RE
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-static Col tint(Col c)                       /* identical to galla-ui's: turn the hue, keep the brightness */
+static Col tint(Col c)                       /* identical to mustard-ui's: turn the hue, keep the brightness */
 {
 	if (!theme) return c;
 	float r = c.r, g = c.g, b = c.b;
@@ -1754,7 +1754,7 @@ static int platform_init(void)
 	return pres_tex ? 0 : -1;
 }
 
-/* pad: straight from evdev, button codes from ROMS:/galla/inputmap like galla-ui */
+/* pad: straight from evdev, button codes from ROMS:/galla/inputmap like mustard-ui */
 enum { KM_UP, KM_DOWN, KM_LEFT, KM_RIGHT, KM_A, KM_B, KM_X, KM_Y, KM_L, KM_R, KM_L2, KM_R2, KM_SEL, KM_STA, KM_MNU, KM_COUNT };
 static const char *const KM_KEY[KM_COUNT] = { "up", "down", "left", "right", "a", "b", "x", "y", "l", "r", "l2", "r2", "select", "start", "menu" };
 static int kmap[KM_COUNT] = { 544, 545, 546, 547, 305, 304, 307, 308, 310, 311, 312, 313, 314, 315, 316 };

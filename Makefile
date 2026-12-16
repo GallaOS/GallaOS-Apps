@@ -1,4 +1,4 @@
-# GallaOS-Apps: native build for a PC / the device. The image build uses xplorer/buildroot instead.
+# GallaOS-Ketchup: native build for a PC / the device. The image build uses xplorer/buildroot instead.
 CC      ?= cc
 CFLAGS  ?= -O2 -Wall -ffunction-sections -fdata-sections
 MZ_FLAGS := -DMINIZ_NO_ARCHIVE_WRITING_APIS -DMINIZ_NO_ZLIB_APIS
@@ -8,7 +8,7 @@ PREFIX  ?= /usr
 
 all: build/galla-xplorer
 
-build/galla-xplorer: xplorer/src/galla-xplorer.c xplorer/src/galla-pixel.h xplorer/src/miniz.h build/miniz.o
+build/galla-xplorer: xplorer/src/galla-xplorer.c xplorer/src/mustard-pixel.h xplorer/src/miniz.h build/miniz.o
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(MZ_FLAGS) $(SDL_CFLAGS) -Ixplorer/src -o $@ xplorer/src/galla-xplorer.c build/miniz.o $(SDL_LIBS) -lm -Wl,--gc-sections
 

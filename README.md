@@ -1,6 +1,6 @@
-# GallaOS Apps
+# Ketchup
 
-Apps for [GallaOS](https://github.com/GallaOS/GallaOS), each in its own folder, in GallaUI's style
+Ketchup is the apps repository for [GallaOS](https://github.com/GallaOS/GallaOS), each app in its own folder, in Mustard's style
 (240x240 integer-scaled canvas, built-in pixel font, ROMS:/galla/colorscheme theme, pad mapping from
 ROMS:/galla/inputmap). Apps appear under **Applications** in the launcher.
 
@@ -64,4 +64,4 @@ Build for aarch64 against the image's SDL2 (`make CC=aarch64-linux-gnu-gcc` also
 
 `XPLORER_ROMS` / `XPLORER_GALLA` point the app at other folders, and `galla-xplorer <path>` opens a folder directly.
 
-`xplorer/src/galla-pixel.h` is copied from GallaOS-Frontend (generated font): update it when the font changes.
+`xplorer/src/mustard-pixel.h` is copied from [GallaOS-Mustard](https://github.com/GallaOS/GallaOS-Mustard) (generated font): update it when the font changes.
