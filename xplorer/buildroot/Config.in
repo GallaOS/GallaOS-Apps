@@ -3,5 +3,5 @@ config BR2_PACKAGE_GALLA_XPLORER
 	select BR2_PACKAGE_SDL2
 	help
 	  Galla Xplorer: file explorer for the GALLA and ROMS partitions
-	  (browse, view, copy, move, rename, delete, open and extract zips), in Mustard's style.
+	  (browse, view, copy, move, rename, delete, open and extract zips), in Xenon's style.
 	  Built from https://github.com/GallaOS/GallaOS-Ketchup.
