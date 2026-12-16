@@ -44,13 +44,13 @@ diff -ruN a/br2-external/package/rgos/galla-xplorer/Config.in os2/br2-external/p
 +	help
 +	  Galla Xplorer: file explorer for the GALLA and ROMS partitions
 +	  (browse, view, copy, move, rename, delete, open and extract zips), in Xenon's style.
-+	  Built from https://github.com/GallaOS/GallaOS-Ketchup.
++	  Built from https://github.com/GallaOS/GallaOS-Argon.
 diff -ruN a/br2-external/package/rgos/galla-xplorer/galla-xplorer.mk os2/br2-external/package/rgos/galla-xplorer/galla-xplorer.mk
 --- a/br2-external/package/rgos/galla-xplorer/galla-xplorer.mk	1970-01-01 00:00:00.000000000 +0000
 +++ b/br2-external/package/rgos/galla-xplorer/galla-xplorer.mk	2026-12-11 20:34:32.669199616 +0000
 @@ -0,0 +1,19 @@
 +GALLA_XPLORER_VERSION = main
-+GALLA_XPLORER_SITE = https://github.com/GallaOS/GallaOS-Ketchup.git
++GALLA_XPLORER_SITE = https://github.com/GallaOS/GallaOS-Argon.git
 +GALLA_XPLORER_SITE_METHOD = git
 +GALLA_XPLORER_GIT_SUBMODULES = NO
 +GALLA_XPLORER_DEPENDENCIES = sdl2
