@@ -1,4 +1,4 @@
-# GallaOS-Ketchup: native build for a PC / the device. The image build uses xplorer/buildroot instead.
+# GallaOS-Argon: native build for a PC / the device. The image build uses xplorer/buildroot instead.
 CC      ?= cc
 CFLAGS  ?= -O2 -Wall -ffunction-sections -fdata-sections
 MZ_FLAGS := -DMINIZ_NO_ARCHIVE_WRITING_APIS -DMINIZ_NO_ZLIB_APIS
